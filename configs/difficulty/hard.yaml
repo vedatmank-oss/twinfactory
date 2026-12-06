@@ -1,0 +1,13 @@
+name: hard
+n_nodes: [18, 32]
+avg_degree: [2.6, 4.0]
+models: [tree_plus, gnp, ws, ba, grid]
+directed_prob: 0.3
+weighted_prob: 0.4
+capacity_prob: 0.4
+connected_prob: 0.7
+max_edges: 60
+skins: [plain, power_grid, it_topology, supply_chain]
+layouts: [spring, kamada_kawai, circular, shell]
+weight_range: [1, 9]
+capacity_range: [1, 9]

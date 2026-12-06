@@ -1,0 +1,8 @@
+per_scene:
+  1: 2
+  2: 2
+  3: 2
+  4: 2
+  5: 1
+probe_prob: 0.25
+twins_per_scene: 1

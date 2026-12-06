@@ -1,127 +1,58 @@
-"""Deterministic on-disk response cache and raw response archival."""
+"""On-disk response cache (SQLite, stdlib only). Re-running analysis never repeats paid calls.
 
+The key covers everything that can change a model's reply: provider, model id, endpoint,
+variant, system+user text, image bytes (sha256), temperature and max_tokens.
+"""
 from __future__ import annotations
 
 import hashlib
 import json
-import re
 import sqlite3
+import threading
 from pathlib import Path
-from typing import Any
 
-try:
-    import diskcache  # type: ignore[import-not-found]
-except ImportError:
-    diskcache = None
-
-_SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+from twinfactory.evaluate.adapters.base import AdapterResponse, Prompt
 
 
-def compute_image_hash(image_path: Path | None) -> str:
-    """Compute SHA-256 hex digest of an image file, or ``no_image`` when absent."""
-    if image_path is None:
-        return "no_image"
-    digest = hashlib.sha256()
-    with image_path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def make_key(*, provider: str, model_id: str, base_url: str | None, variant: str, prompt: Prompt,
+             image_sha: str | None, temperature: float, max_tokens: int) -> str:
+    blob = json.dumps(
+        [provider, model_id, base_url or "", variant, prompt.system, prompt.user, image_sha or "",
+         round(temperature, 6), max_tokens], ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def make_cache_key(
-    *,
-    model: str,
-    system_prompt: str,
-    question: str,
-    image_hash: str,
-) -> str:
-    """Build a deterministic cache key from model, prompts, and image hash."""
-    payload = json.dumps(
-        {
-            "model": model,
-            "system_prompt": system_prompt,
-            "question": question,
-            "image_hash": image_hash,
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+class ResponseCache:
+    def __init__(self, path: str | Path = "cache/responses.sqlite3"):
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(self.path, check_same_thread=False)
+        self._db.execute("CREATE TABLE IF NOT EXISTS responses (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self._db.commit()
 
+    def get(self, key: str) -> tuple[AdapterResponse, float | None] | None:
+        with self._lock:
+            row = self._db.execute("SELECT value FROM responses WHERE key=?", (key,)).fetchone()
+        if row is None:
+            return None
+        d = json.loads(row[0])
+        return AdapterResponse(d["text"], d.get("input_tokens"), d.get("output_tokens"),
+                               d.get("finish_reason")), d.get("latency_s")
 
-class _SqliteStore:
-    """Stdlib SQLite fallback when ``diskcache`` is not installed."""
+    def set(self, key: str, resp: AdapterResponse, latency_s: float | None) -> None:
+        value = json.dumps({"text": resp.text, "input_tokens": resp.input_tokens,
+                            "output_tokens": resp.output_tokens, "finish_reason": resp.finish_reason,
+                            "latency_s": latency_s})
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO responses (key, value) VALUES (?, ?)", (key, value))
+            self._db.commit()
 
-    def __init__(self, db_path: Path) -> None:
-        self._conn = sqlite3.connect(str(db_path))
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-        )
-        self._conn.commit()
-
-    def get(self, key: str) -> dict[str, Any] | None:
-        row = self._conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
-        return json.loads(row[0]) if row else None
-
-    def set(self, key: str, value: dict[str, Any]) -> None:
-        encoded = json.dumps(value, ensure_ascii=False)
-        self._conn.execute(
-            "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
-            (key, encoded),
-        )
-        self._conn.commit()
+    def __len__(self) -> int:
+        with self._lock:
+            return self._db.execute("SELECT COUNT(*) FROM responses").fetchone()[0]
 
     def close(self) -> None:
-        self._conn.close()
-
-
-class EvalCache:
-    """On-disk response cache keyed by model, prompt, and image hash."""
-
-    def __init__(self, cache_dir: Path) -> None:
-        self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        if diskcache is not None:
-            self._backend: Any = diskcache.Cache(str(self.cache_dir))
-            self._uses_diskcache = True
-        else:
-            self._backend = _SqliteStore(self.cache_dir / "cache.sqlite3")
-            self._uses_diskcache = False
-
-    def get(self, key: str) -> dict[str, Any] | None:
-        """Retrieve a cached response dict if present."""
-        return self._backend.get(key)
-
-    def set(self, key: str, value: dict[str, Any]) -> None:
-        """Persist a response dict under ``key``."""
-        self._backend.set(key, value)
-
-    def close(self) -> None:
-        """Close underlying storage handles."""
-        self._backend.close()
-
-    def __enter__(self) -> EvalCache:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
-
-
-def save_raw_response(
-    raw_dir: Path,
-    *,
-    item_id: str,
-    model: str,
-    prompt_variant: str,
-    payload: dict[str, Any],
-) -> Path:
-    """Write a raw model response JSON file on disk for inspection."""
-    safe_model = _SAFE_NAME_RE.sub("_", model).strip("_") or "model"
-    safe_item = _SAFE_NAME_RE.sub("_", item_id).strip("_") or "item"
-    safe_variant = _SAFE_NAME_RE.sub("_", prompt_variant).strip("_") or "default"
-
-    out_dir = Path(raw_dir) / safe_model
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{safe_item}__{safe_variant}.json"
-    out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    return out_path
+        with self._lock:
+            self._db.close()

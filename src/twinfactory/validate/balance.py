@@ -1,160 +1,59 @@
-"""Answer-distribution balance auditing across generated QA items."""
+"""Dataset-level balance check: no answer prior should let a guesser score well.
 
+Looks at original (non-twin) items only, because a twin deliberately flips its partner's answer.
+  * yes/no: overall share of 'yes', and per task type once there are enough items
+  * everything else: the most common answer's share per task type (the majority-class baseline)
+"""
 from __future__ import annotations
 
-import math
-import random
-from collections import Counter, defaultdict
-from typing import Any, Iterable
+import collections
+from dataclasses import dataclass, field
 
-from pydantic import BaseModel, Field
+from twinfactory.schemas import QAItem
 
 
-class TaskBalanceStats(BaseModel):
-    """Balance summary for a single question template/task type."""
-
-    task_type: str
-    total_count: int
-    unique_answers: int
-    counts: dict[str, int]
-    majority_answer: str
-    majority_fraction: float
-    min_class_fraction: float
-    normalized_entropy: float
-    is_balanced: bool
-    warnings: list[str] = Field(default_factory=list)
+@dataclass
+class BalanceReport:
+    passed: bool
+    yes_share: float | None
+    n_bool: int
+    per_task: dict[str, dict] = field(default_factory=dict)
+    problems: list[str] = field(default_factory=list)
 
 
-class BalanceReport(BaseModel):
-    """Aggregate answer-balance audit across all task types."""
-
-    total_items: int
-    all_balanced: bool
-    per_task: dict[str, TaskBalanceStats]
-
-
-def _extract_field(item: Any, key: str) -> Any:
-    """Read a field from either a dict or an attribute-bearing object."""
-    if isinstance(item, dict):
-        return item[key]
-    return getattr(item, key)
+def majority_baselines(items: list[QAItem]) -> dict[str, float]:
+    """Per task type: share of the most common gold answer (what a prior-only guesser gets)."""
+    by: dict[str, list[str]] = collections.defaultdict(list)
+    for it in items:
+        by[it.task_type].append(it.answer)
+    return {t: collections.Counter(a).most_common(1)[0][1] / len(a) for t, a in by.items()}
 
 
-def _canonical_answer_key(answer: Any) -> str:
-    """Normalize answers into stable bucket keys for frequency counting."""
-    if isinstance(answer, bool):
-        return "true" if answer else "false"
-    if isinstance(answer, float) and answer.is_integer():
-        return str(int(answer))
-    if isinstance(answer, list):
-        return repr(answer)
-    return str(answer).strip()
-
-
-def _normalized_entropy(counts: list[int]) -> float:
-    """Compute Shannon entropy normalized to ``[0.0, 1.0]``."""
-    total = sum(counts)
-    k = len(counts)
-    if total == 0 or k <= 1:
-        return 0.0
-    entropy = -sum((c / total) * math.log2(c / total) for c in counts if c > 0)
-    return entropy / math.log2(k)
-
-
-def check_balance(
-    items: Iterable[Any],
-    *,
-    max_majority_fraction: float = 0.70,
-    min_unique_answers: int = 2,
-    min_group_size: int = 10,
-) -> BalanceReport:
-    """Audit answer distribution per ``task_type`` across a batch of QA items."""
-    grouped: dict[str, Counter[str]] = defaultdict(Counter)
-    total_items = 0
-
-    for item in items:
-        task_type = str(_extract_field(item, "task_type"))
-        answer_key = _canonical_answer_key(_extract_field(item, "answer"))
-        grouped[task_type][answer_key] += 1
-        total_items += 1
-
-    per_task: dict[str, TaskBalanceStats] = {}
-    all_balanced = True
-
-    for task_type in sorted(grouped):
-        counter = grouped[task_type]
-        count = sum(counter.values())
-        maj_answer, maj_count = counter.most_common(1)[0]
-        min_count = min(counter.values())
-        maj_frac = maj_count / count
-        min_frac = min_count / count
-        entropy = _normalized_entropy(list(counter.values()))
-
-        warnings: list[str] = []
-        if count >= min_group_size:
-            if len(counter) < min_unique_answers:
-                warnings.append(
-                    f"too_few_unique_answers:{len(counter)}<{min_unique_answers}"
-                )
-            if maj_frac > max_majority_fraction:
-                warnings.append(
-                    f"majority_skew:{maj_frac:.3f}>{max_majority_fraction:.3f}"
-                )
-
-        is_balanced = len(warnings) == 0
-        if not is_balanced:
-            all_balanced = False
-
-        per_task[task_type] = TaskBalanceStats(
-            task_type=task_type,
-            total_count=count,
-            unique_answers=len(counter),
-            counts=dict(counter),
-            majority_answer=maj_answer,
-            majority_fraction=maj_frac,
-            min_class_fraction=min_frac,
-            normalized_entropy=entropy,
-            is_balanced=is_balanced,
-            warnings=warnings,
-        )
-
-    return BalanceReport(
-        total_items=total_items,
-        all_balanced=all_balanced,
-        per_task=per_task,
-    )
-
-
-def select_balanced_indices(
-    items: list[Any],
-    *,
-    max_per_class_ratio: float = 2.0,
-    seed: int = 42,
-) -> list[int]:
-    """Return sorted indices after capping over-represented answer classes per task."""
-    rng = random.Random(seed)
-    buckets: dict[tuple[str, str], list[int]] = defaultdict(list)
-    by_task: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
-
-    for idx, item in enumerate(items):
-        task_type = str(_extract_field(item, "task_type"))
-        ans_key = _canonical_answer_key(_extract_field(item, "answer"))
-        buckets[(task_type, ans_key)].append(idx)
-        by_task[task_type][ans_key].append(idx)
-
-    keep: list[int] = []
-    for task_type, ans_map in by_task.items():
-        if len(ans_map) <= 1:
-            for idxs in ans_map.values():
-                keep.extend(idxs)
+def check_balance(items: list[QAItem], *, yes_range: tuple[float, float] = (0.40, 0.60),
+                  max_majority: float = 0.45, min_n: int = 20) -> BalanceReport:
+    base = [i for i in items if i.twin_of is None]
+    per_task: dict[str, dict] = {}
+    problems: list[str] = []
+    by: dict[str, list[QAItem]] = collections.defaultdict(list)
+    for it in base:
+        by[it.task_type].append(it)
+    for task, group in sorted(by.items()):
+        counts = collections.Counter(i.answer for i in group)
+        top_ans, top_n = counts.most_common(1)[0]
+        row = {"n": len(group), "majority_answer": top_ans, "majority_share": round(top_n / len(group), 3),
+               "n_distinct": len(counts)}
+        per_task[task] = row
+        if len(group) < min_n:
             continue
-        min_size = min(len(idxs) for idxs in ans_map.values())
-        cap = max(1, int(math.floor(min_size * max_per_class_ratio)))
-        for ans_key in sorted(ans_map):
-            idxs = list(ans_map[ans_key])
-            if len(idxs) > cap:
-                rng.shuffle(idxs)
-                idxs = idxs[:cap]
-            keep.extend(idxs)
-
-    return sorted(keep)
+        if group[0].answer_type == "bool":
+            lo, hi = yes_range
+            share = counts.get("yes", 0) / len(group)
+            if not lo <= share <= hi:
+                problems.append(f"{task}: yes-share {share:.2f} outside [{lo}, {hi}] (n={len(group)})")
+        elif task != "edge_list" and top_n / len(group) > max_majority:
+            problems.append(f"{task}: answer {top_ans!r} is {top_n / len(group):.0%} of items (limit {max_majority:.0%})")
+    bools = [i for i in base if i.answer_type == "bool"]
+    yes_share = (sum(1 for i in bools if i.answer == "yes") / len(bools)) if bools else None
+    if yes_share is not None and len(bools) >= min_n and not yes_range[0] <= yes_share <= yes_range[1]:
+        problems.append(f"overall yes-share {yes_share:.2f} outside {yes_range}")
+    return BalanceReport(not problems, yes_share, len(bools), per_task, problems)

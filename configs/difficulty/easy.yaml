@@ -1,0 +1,13 @@
+name: easy
+n_nodes: [6, 9]
+avg_degree: [1.8, 2.6]
+models: [tree_plus, gnp, ws]
+directed_prob: 0.0
+weighted_prob: 0.25
+capacity_prob: 0.25
+connected_prob: 0.8
+max_edges: 14
+skins: [plain, power_grid, it_topology, supply_chain]
+layouts: [spring, kamada_kawai, circular]
+weight_range: [1, 9]
+capacity_range: [1, 9]

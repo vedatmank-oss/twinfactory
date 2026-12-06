@@ -1,0 +1,12 @@
+- program: edges_cross
+  texts:
+    - "In the drawing, does the link between {a} and {b} cross the link between {c} and {d}? (Crossing lines are not connected to each other.)"
+    - "Does the link joining {a} and {b} cross the link joining {c} and {d} in the picture?"
+- program: count_crossings
+  texts:
+    - "How many pairs of links cross each other in the drawing? (Crossing lines do not connect.)"
+    - "Count the places where two links cross each other without sharing a node."
+- program: edge_direction
+  texts:
+    - "Is the link between {a} and {b} directed from {a} to {b}? (Check the arrowhead.)"
+    - "Does the arrow on the link between {a} and {b} point toward {b}?"

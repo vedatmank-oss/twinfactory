@@ -1,0 +1,12 @@
+- program: is_adjacent
+  texts:
+    - "Are nodes {a} and {b} directly linked by a single link (in either direction)?"
+    - "Is there a direct link between {a} and {b}?"
+- program: edge_weight
+  texts:
+    - "What is the number written on the link between {a} and {b}?"
+    - "What weight is shown on the link connecting {a} and {b}?"
+- program: neighbors_of
+  texts:
+    - "Which nodes are directly linked to node {x}?"
+    - "List every node that shares a direct link with {x}."

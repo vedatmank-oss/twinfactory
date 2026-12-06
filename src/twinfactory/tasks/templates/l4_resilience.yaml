@@ -1,0 +1,20 @@
+- program: connected_after_removal
+  texts:
+    - "If node {x} fails and is removed together with its links, can every remaining node still reach every other remaining node?"
+    - "Remove node {x} and all of its links. Is the rest of the network still fully connected?"
+- program: count_bridges
+  texts:
+    - "How many links are single points of failure, meaning removing that one link would split the network into two parts?"
+    - "Count the links whose removal would disconnect the network."
+- program: count_cut_nodes
+  texts:
+    - "How many nodes are single points of failure, meaning removing that one node (with its links) would disconnect the remaining network?"
+    - "Count the nodes whose removal would split the rest of the network into separate parts."
+- program: path_avoiding
+  texts:
+    - "Is there a route from {s} to {t} that does not pass through node {x}?"
+    - "If node {x} is out of service, can {s} still reach {t}?"
+- program: max_flow
+  texts:
+    - "Each link shows its capacity, and a link can carry that amount in each allowed direction. What is the maximum total flow that can be sent from {s} to {t}?"
+    - "Using the capacities written on the links, what is the largest amount that can flow from {s} to {t} at the same time?"

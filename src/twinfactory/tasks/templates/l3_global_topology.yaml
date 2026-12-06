@@ -1,0 +1,16 @@
+- program: path_exists
+  texts:
+    - "Following the links (and any arrow directions), is there a route from {s} to {t}?"
+    - "Can you travel from {s} to {t} by following links, respecting arrows if there are any?"
+- program: shortest_path_length
+  texts:
+    - "What is the smallest number of links you must follow to get from {s} to {t}?"
+    - "Counting links, what is the length of the shortest route from {s} to {t}?"
+- program: weighted_shortest_length
+  texts:
+    - "Each link shows a number. What is the smallest total of link numbers on any route from {s} to {t}?"
+    - "What is the minimum total weight needed to get from {s} to {t}?"
+- program: num_components
+  texts:
+    - "The network is split into separate groups with no links between them. How many separate groups are there?"
+    - "How many disconnected parts does this network consist of?"

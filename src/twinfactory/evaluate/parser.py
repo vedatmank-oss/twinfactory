@@ -1,229 +1,127 @@
-"""Deterministic parser for strict-JSON model outputs."""
+"""Strict reply parsing and answer normalisation (Task 5). No model is involved.
 
+A reply is parsed only if it contains a JSON object with an "answer" key (the last such object
+wins, so reasoning text before it is fine). There is no fuzzy fallback: a reply that is not in
+the requested format is a format failure, reported separately from a wrong answer.
+"""
 from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel
+from twinfactory.tasks.probe import parse_edge_list
 
-_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
-_EDGE_ARROW_RE = re.compile(r"\s*(?:<->|<--|-->|->|--|—|–|,)\s*|\s+-\s+")
+_DEC = json.JSONDecoder()
 
 
-class ParsedResponse(BaseModel):
-    """Structured outcome of parsing raw model output."""
-
-    raw_text: str
-    parsed_ok: bool
+@dataclass
+class ParsedReply:
+    parse_ok: bool
     answer: Any = None
     confidence: float | None = None
-    error: str | None = None
+    links: list | None = None
 
 
-def _extract_balanced_json_objects(text: str) -> list[str]:
-    """Scan text for balanced top-level ``{...}`` substrings."""
-    objects: list[str] = []
-    depth = 0
-    start: int | None = None
-    in_string = False
-    escape = False
-
-    for idx, ch in enumerate(text):
-        if escape:
-            escape = False
-            continue
-        if ch == "\\" and in_string:
-            escape = True
-            continue
-        if ch == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-
-        if ch == "{":
-            if depth == 0:
-                start = idx
-            depth += 1
-        elif ch == "}" and depth > 0:
-            depth -= 1
-            if depth == 0 and start is not None:
-                objects.append(text[start : idx + 1])
-                start = None
-
-    return objects
-
-
-def _extract_json_dict(raw_text: str) -> dict[str, Any]:
-    """Extract the final JSON object from raw model text."""
-    stripped = raw_text.strip()
-    if not stripped:
-        raise ValueError("empty_response")
-
-    candidates: list[str] = [stripped]
-    fenced = _CODE_FENCE_RE.findall(stripped)
-    candidates.extend(reversed(fenced))
-    candidates.extend(reversed(_extract_balanced_json_objects(stripped)))
-
-    for candidate in candidates:
+def extract_json_objects(text: str) -> list[dict]:
+    out: list[dict] = []
+    i = 0
+    while True:
+        i = text.find("{", i)
+        if i == -1:
+            return out
         try:
-            loaded = json.loads(candidate)
-        except json.JSONDecodeError:
+            obj, end = _DEC.raw_decode(text, i)
+        except ValueError:
+            i += 1
             continue
-        if isinstance(loaded, dict):
-            return loaded
+        if isinstance(obj, dict):
+            out.append(obj)
+        i = end
 
-    raise ValueError("no_valid_json_object")
 
-
-def _parse_confidence(value: Any) -> float | None:
-    """Coerce confidence into ``[0.0, 1.0]`` or return ``None`` if absent/invalid."""
-    if value is None or isinstance(value, bool):
+def _confidence(v: Any) -> float | None:
+    if isinstance(v, bool) or v is None:
         return None
     try:
-        conf = float(value)
+        x = float(v)
     except (TypeError, ValueError):
         return None
-    if not (0.0 <= conf <= 1.0):
-        # Handle models that occasionally emit percentages like 85 instead of 0.85.
-        if 1.0 < conf <= 100.0:
-            conf = conf / 100.0
+    if 1.0 < x <= 100.0:      # tolerate percentages
+        x /= 100.0
+    return x if 0.0 <= x <= 1.0 else None
+
+
+def parse_reply(text: str) -> ParsedReply:
+    objs = [o for o in extract_json_objects(text or "") if "answer" in o]
+    if not objs:
+        return ParsedReply(False)
+    o = objs[-1]
+    links = o.get("links")
+    return ParsedReply(True, o["answer"], _confidence(o.get("confidence")),
+                       links if isinstance(links, list) else None)
+
+
+# ---- normalisation --------------------------------------------------------------------------
+def _clean(s: str) -> str:
+    return s.strip().strip("\"'`").strip().rstrip(".").strip()
+
+
+def normalize_answer(raw: Any, answer_type: str) -> str | None:
+    """Canonical string comparable with QAItem.answer, or None if the value is unusable."""
+    if answer_type == "bool":
+        if isinstance(raw, bool):
+            return "yes" if raw else "no"
+        if isinstance(raw, str):
+            s = _clean(raw).casefold()
+            if s in ("yes", "true"):
+                return "yes"
+            if s in ("no", "false"):
+                return "no"
+        return None
+
+    if answer_type == "int":
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            return str(raw)
+        if isinstance(raw, float):
+            return str(int(raw)) if raw.is_integer() else None
+        if isinstance(raw, str):
+            s = _clean(raw)
+            if re.fullmatch(r"-?\d+", s):
+                return str(int(s))
+            if re.fullmatch(r"-?\d+\.0+", s):
+                return str(int(float(s)))
+        return None
+
+    if answer_type == "node":
+        if isinstance(raw, list) and len(raw) == 1:
+            raw = raw[0]
+        if isinstance(raw, str):
+            return _clean(raw) or None
+        return None
+
+    if answer_type == "node_list":
+        if isinstance(raw, str):
+            parts = re.split(r"[,;\n]", raw.strip().strip("[]"))
+        elif isinstance(raw, list):
+            parts = [x for x in raw if isinstance(x, (str, int)) and not isinstance(x, bool)]
         else:
             return None
-    return max(0.0, min(1.0, conf))
+        names = {_clean(str(p)) for p in parts}
+        names.discard("")
+        return ", ".join(sorted(names))
 
+    if answer_type == "edge_list":
+        if isinstance(raw, list):
+            pairs = [(str(p[0]).strip(), str(p[1]).strip()) for p in raw
+                     if isinstance(p, (list, tuple)) and len(p) == 2]
+        elif isinstance(raw, str):
+            pairs = parse_edge_list(raw)
+        else:
+            return None
+        return json.dumps([list(p) for p in sorted(set(pairs))], ensure_ascii=False)
 
-def normalize_bool(value: Any) -> bool:
-    """Normalize booleans and common yes/no strings."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)) and value in (0, 1):
-        return bool(value)
-    if isinstance(value, str):
-        token = value.strip().lower()
-        if token in {"true", "yes", "y", "1"}:
-            return True
-        if token in {"false", "no", "n", "0"}:
-            return False
-    raise ValueError(f"invalid_bool:{value!r}")
-
-
-def normalize_int(value: Any) -> int:
-    """Normalize integer values without silently truncating non-integers."""
-    if isinstance(value, bool):
-        raise ValueError(f"invalid_int:{value!r}")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        if value.is_integer():
-            return int(value)
-        raise ValueError(f"non_integer_float:{value!r}")
-    if isinstance(value, str):
-        cleaned = value.strip().replace(",", "")
-        try:
-            return int(cleaned)
-        except ValueError:
-            as_float = float(cleaned)
-            if as_float.is_integer():
-                return int(as_float)
-            raise ValueError(f"non_integer_string:{value!r}") from None
-    raise ValueError(f"invalid_int:{value!r}")
-
-
-def normalize_float(value: Any) -> float:
-    """Normalize numeric values to float."""
-    if isinstance(value, bool):
-        raise ValueError(f"invalid_float:{value!r}")
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        return float(value.strip().replace(",", ""))
-    raise ValueError(f"invalid_float:{value!r}")
-
-
-def normalize_str(value: Any) -> str:
-    """Normalize scalar answers to a whitespace-collapsed string."""
-    if value is None or isinstance(value, (dict, list)):
-        raise ValueError(f"invalid_str:{value!r}")
-    return " ".join(str(value).strip().split())
-
-
-def _parse_edge_item(item: Any) -> tuple[str, str]:
-    """Parse a single edge representation into ``(u, v)``."""
-    if isinstance(item, (list, tuple)) and len(item) == 2:
-        return normalize_str(item[0]), normalize_str(item[1])
-    if isinstance(item, dict):
-        for u_key, v_key in (("u", "v"), ("source", "target"), ("from", "to")):
-            if u_key in item and v_key in item:
-                return normalize_str(item[u_key]), normalize_str(item[v_key])
-    if isinstance(item, str):
-        cleaned = item.strip().strip("()[]")
-        parts = _EDGE_ARROW_RE.split(cleaned)
-        if len(parts) == 2 and parts[0] and parts[1]:
-            return normalize_str(parts[0]), normalize_str(parts[1])
-    raise ValueError(f"invalid_edge_item:{item!r}")
-
-
-def normalize_edge_list(value: Any) -> list[tuple[str, str]]:
-    """Normalize a list of edge pairs from JSON or delimited strings."""
-    if isinstance(value, str):
-        raw_items = [part.strip() for part in value.split(";") if part.strip()]
-        if len(raw_items) == 1 and "," in raw_items[0] and "-" in raw_items[0]:
-            raw_items = [part.strip() for part in raw_items[0].split(",") if part.strip()]
-        return [_parse_edge_item(item) for item in raw_items]
-    if isinstance(value, list):
-        return [_parse_edge_item(item) for item in value]
-    raise ValueError(f"invalid_edge_list:{value!r}")
-
-
-_NORMALIZERS = {
-    "bool": normalize_bool,
-    "int": normalize_int,
-    "float": normalize_float,
-    "str": normalize_str,
-    "edge_list": normalize_edge_list,
-}
-
-
-def normalize_answer(value: Any, answer_type: str = "str") -> Any:
-    """Normalize an extracted answer according to its declared type."""
-    if answer_type not in _NORMALIZERS:
-        available = ", ".join(sorted(_NORMALIZERS))
-        raise ValueError(f"Unknown answer_type {answer_type!r}. Available: {available}")
-    return _NORMALIZERS[answer_type](value)
-
-
-def parse_response(raw_text: str, answer_type: str = "str") -> ParsedResponse:
-    """Parse raw model text into a normalized answer and confidence."""
-    try:
-        payload = _extract_json_dict(raw_text)
-    except ValueError as exc:
-        return ParsedResponse(raw_text=raw_text, parsed_ok=False, error=str(exc))
-
-    if "answer" not in payload:
-        return ParsedResponse(
-            raw_text=raw_text,
-            parsed_ok=False,
-            confidence=_parse_confidence(payload.get("confidence")),
-            error="missing_answer_key",
-        )
-
-    confidence = _parse_confidence(payload.get("confidence"))
-    try:
-        normalized = normalize_answer(payload["answer"], answer_type=answer_type)
-    except (TypeError, ValueError) as exc:
-        return ParsedResponse(
-            raw_text=raw_text,
-            parsed_ok=False,
-            confidence=confidence,
-            error=f"answer_normalization_failed:{exc}",
-        )
-
-    return ParsedResponse(
-        raw_text=raw_text,
-        parsed_ok=True,
-        answer=normalized,
-        confidence=confidence,
-    )
+    raise ValueError(f"unknown answer_type {answer_type!r}")

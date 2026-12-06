@@ -1,0 +1,75 @@
+# Models under test. Keys are read from the environment variable named in api_key_env
+# (never write a key into this file). Fill the price fields from each provider's pricing page
+# so the harness can report cost; leave them null and cost is simply reported as unknown.
+defaults:
+  temperature: 0.0
+  timeout_s: 120
+  send_temperature: true
+
+models:
+  # List prices per million tokens, from Anthropic's pricing page (checked 2026-12-06).
+  # Re-check before quoting cost in the write-up; prices change.
+  - name: claude-sonnet-5-5
+    provider: anthropic
+    model_id: claude-sonnet-5-5
+    api_key_env: ANTHROPIC_API_KEY
+    max_concurrency: 4
+    max_tokens: 1024
+    price_in_per_mtok: 2.0
+    price_out_per_mtok: 10.0
+    enabled: true
+
+  - name: claude-haiku-5-5
+    provider: anthropic
+    model_id: claude-haiku-5-5
+    api_key_env: ANTHROPIC_API_KEY
+    max_concurrency: 8
+    max_tokens: 1024
+    price_in_per_mtok: 0.10     # rate for prompts under 100k tokens; ours are far below that
+    price_out_per_mtok: 0.50
+    enabled: true
+
+  - name: claude-opus-5-5
+    provider: anthropic
+    model_id: claude-opus-5-5
+    api_key_env: ANTHROPIC_API_KEY
+    max_concurrency: 2
+    max_tokens: 1024
+    price_in_per_mtok: 4.0
+    price_out_per_mtok: 20.0
+    enabled: false              # the expensive one: turn on for the final run
+
+  # --- fill in the model IDs you have access to, then set enabled: true -------------------
+  - name: openai-main
+    provider: openai
+    model_id: REPLACE_WITH_MODEL_ID
+    api_key_env: OPENAI_API_KEY
+    max_concurrency: 4
+    max_tokens: 1024
+    # reasoning models: raise max_tokens (hidden reasoning counts) and set send_temperature: false
+    enabled: false
+
+  - name: gemini-main
+    provider: gemini
+    model_id: REPLACE_WITH_MODEL_ID
+    api_key_env: GEMINI_API_KEY
+    max_concurrency: 4
+    max_tokens: 2048          # thinking tokens count toward this limit on Gemini
+    enabled: false
+
+  - name: open-local
+    provider: openai_compat   # vLLM / Ollama / OpenRouter / any OpenAI-compatible server
+    model_id: REPLACE_WITH_MODEL_ID
+    base_url: http://localhost:8000/v1
+    api_key_env: null
+    max_concurrency: 2
+    max_tokens: 1024
+    enabled: false
+
+# Cheap text-only model used by the blind-baseline gate (must be one of the models above).
+blind_baseline:
+  model: claude-haiku-5-5
+  alpha: 0.01
+  margin: 0.10
+  min_n: 20
+  policy: non_bool     # drop non-yes/no items the blind model gets right; yes/no judged per task type

@@ -1,207 +1,229 @@
-"""Unit tests for redundant plain-Python graph solvers and balance checks."""
-
-from __future__ import annotations
-
-import random
-import unittest
+import asyncio
+import json
 
 import networkx as nx
+import numpy as np
+import pytest
+from PIL import Image
 
-from twinfactory.validate.balance import check_balance, select_balanced_indices
-from twinfactory.validate.redundant_solver import (
-    EdgeSpec,
-    GraphSpec,
-    are_directly_linked,
-    connected_components_count,
-    edge_weight,
-    find_bridges,
-    is_bridge,
-    is_connected_after_node_removal,
-    max_flow,
-    node_count,
-    node_degree,
-    shortest_path_length,
-    solve_question,
-    validate_against_reference,
-)
+from fixtures.fake_render import attach_boxes, render
+from fixtures.tiny import make_connected, make_tiny
+from twinfactory.evaluate.adapters.base import Adapter, AdapterResponse
+from twinfactory.evaluate.config import BlindBaselineConfig, ModelConfig
+from twinfactory.scene.generator import load_gen_config
+from twinfactory.schemas import EvidenceBox, EvidenceRef, ModelResult, QAItem
+from twinfactory.tasks.question_gen import generate_dataset
+from twinfactory.utils.seeding import derive_seed
+from twinfactory.validate import blind_baseline, construction, evidence_ablation
+from twinfactory.validate.balance import check_balance, majority_baselines
+from twinfactory.validate.common import binom_sf
 
 
-def _to_nx(spec: GraphSpec) -> nx.Graph:
-    """Convert GraphSpec into a NetworkX Graph/DiGraph/MultiGraph for cross-checking."""
-    # Detect parallel edges on the same unordered/ordered pair.
-    seen: set[tuple[str, str]] = set()
-    has_parallel = False
-    for e in spec.edges:
-        key = (e.u, e.v) if spec.directed else tuple(sorted((e.u, e.v)))  # type: ignore[assignment]
-        if key in seen:
-            has_parallel = True
-            break
-        seen.add(key)
-
-    if has_parallel:
-        g: nx.Graph = nx.MultiDiGraph() if spec.directed else nx.MultiGraph()
-    else:
-        g = nx.DiGraph() if spec.directed else nx.Graph()
-
-    g.add_nodes_from(spec.nodes)
-    for e in spec.edges:
-        g.add_edge(e.u, e.v, weight=e.weight, capacity=e.capacity)
-    return g
+def spring(spec):
+    pos = nx.spring_layout(spec.to_networkx().to_undirected(), seed=derive_seed(spec.seed, "layout") % 10**6)
+    return {k: (float(v[0]), float(v[1])) for k, v in pos.items()}
 
 
-class TestRedundantSolverVsNetworkX(unittest.TestCase):
-    def test_handcrafted_undirected_with_bridge_and_parallel_edges(self) -> None:
-        # Triangle A-B-C, bridge C-D, parallel edges D-E (NOT a bridge), isolated F.
-        spec = GraphSpec(
-            nodes=["A", "B", "C", "D", "E", "F"],
-            edges=[
-                EdgeSpec(u="A", v="B", weight=2.0, capacity=5.0),
-                EdgeSpec(u="B", v="C", weight=3.0, capacity=4.0),
-                EdgeSpec(u="A", v="C", weight=10.0, capacity=2.0),
-                EdgeSpec(u="C", v="D", weight=1.0, capacity=6.0),
-                EdgeSpec(u="D", v="E", weight=4.0, capacity=3.0),
-                EdgeSpec(u="D", v="E", weight=2.0, capacity=2.0),
-            ],
-            directed=False,
-        )
-        self.assertEqual(node_count(spec), 6)
-        self.assertEqual(node_degree(spec, "D"), 3)
-        self.assertTrue(are_directly_linked(spec, "C", "A"))
-        self.assertFalse(are_directly_linked(spec, "A", "D"))
-        self.assertEqual(edge_weight(spec, "D", "E"), 2.0)
-        self.assertEqual(shortest_path_length(spec, "A", "E", weighted=False), 3)
-        self.assertEqual(shortest_path_length(spec, "A", "E", weighted=True), 8.0)
-        self.assertIsNone(shortest_path_length(spec, "A", "F", weighted=False))
-        self.assertEqual(connected_components_count(spec), 2)
-        self.assertEqual(find_bridges(spec), [("C", "D")])
-        self.assertTrue(is_bridge(spec, "D", "C"))
-        self.assertFalse(is_bridge(spec, "D", "E"))
-        # Max flow A -> D: path A-B-C (min 4) + path A-C (2) = 6, bottleneck C-D = 6.
-        self.assertAlmostEqual(max_flow(spec, "A", "D"), 6.0)
-        # Max flow D -> E sums parallel edges: 3 + 2 = 5.
-        self.assertAlmostEqual(max_flow(spec, "D", "E"), 5.0)
-
-        # Removing isolated F leaves A-E connected; removing C disconnects A-B from D-E.
-        spec_no_f = GraphSpec(nodes=["A", "B", "C", "D", "E"], edges=spec.edges, directed=False)
-        self.assertTrue(is_connected_after_node_removal(spec_no_f, "A"))
-        self.assertFalse(is_connected_after_node_removal(spec_no_f, "C"))
-
-    def test_randomized_undirected_matches_networkx(self) -> None:
-        rng = random.Random(1234)
-        for trial in range(25):
-            n = rng.randint(4, 10)
-            nodes = [f"N{i}" for i in range(n)]
-            edges: list[EdgeSpec] = []
-            for i in range(n):
-                for j in range(i + 1, n):
-                    if rng.random() < 0.35:
-                        edges.append(
-                            EdgeSpec(
-                                u=nodes[i],
-                                v=nodes[j],
-                                weight=float(rng.randint(1, 9)),
-                                capacity=float(rng.randint(1, 10)),
-                            )
-                        )
-            spec = GraphSpec(nodes=nodes, edges=edges, directed=False)
-            g = _to_nx(spec)
-
-            self.assertEqual(node_count(spec), g.number_of_nodes(), f"trial {trial}")
-            self.assertEqual(
-                connected_components_count(spec),
-                nx.number_connected_components(g),
-                f"trial {trial}",
-            )
-            nx_bridges = sorted(tuple(sorted(e)) for e in nx.bridges(g))
-            self.assertEqual(find_bridges(spec), nx_bridges, f"trial {trial}")
-
-            for node in nodes:
-                self.assertEqual(node_degree(spec, node), g.degree(node))
-                g_sub = g.copy()
-                g_sub.remove_node(node)
-                nx_conn = g_sub.number_of_nodes() <= 1 or nx.is_connected(g_sub)
-                self.assertEqual(is_connected_after_node_removal(spec, node), nx_conn)
-
-            s, t = nodes[0], nodes[-1]
-            try:
-                nx_unweighted = nx.shortest_path_length(g, s, t)
-                nx_weighted = float(nx.shortest_path_length(g, s, t, weight="weight"))
-            except nx.NetworkXNoPath:
-                nx_unweighted = None
-                nx_weighted = None
-
-            self.assertEqual(shortest_path_length(spec, s, t, weighted=False), nx_unweighted)
-            self.assertEqual(shortest_path_length(spec, s, t, weighted=True), nx_weighted)
-            self.assertAlmostEqual(max_flow(spec, s, t), float(nx.maximum_flow_value(g, s, t)))
-
-    def test_randomized_directed_matches_networkx(self) -> None:
-        rng = random.Random(5678)
-        for _ in range(20):
-            n = rng.randint(4, 9)
-            nodes = [f"D{i}" for i in range(n)]
-            edges: list[EdgeSpec] = []
-            for i in range(n):
-                for j in range(n):
-                    if i != j and rng.random() < 0.28:
-                        edges.append(
-                            EdgeSpec(
-                                u=nodes[i],
-                                v=nodes[j],
-                                weight=float(rng.randint(1, 8)),
-                                capacity=float(rng.randint(1, 10)),
-                            )
-                        )
-            spec = GraphSpec(nodes=nodes, edges=edges, directed=True)
-            g = _to_nx(spec)
-
-            for node in nodes:
-                self.assertEqual(node_degree(spec, node, mode="in"), g.in_degree(node))
-                self.assertEqual(node_degree(spec, node, mode="out"), g.out_degree(node))
-                self.assertEqual(node_degree(spec, node, mode="total"), g.degree(node))
-
-            self.assertEqual(
-                connected_components_count(spec),
-                nx.number_weakly_connected_components(g),
-            )
-            s, t = nodes[0], nodes[-1]
-            try:
-                nx_unweighted = nx.shortest_path_length(g, s, t)
-                nx_weighted = float(nx.shortest_path_length(g, s, t, weight="weight"))
-            except nx.NetworkXNoPath:
-                nx_unweighted = None
-                nx_weighted = None
-            self.assertEqual(shortest_path_length(spec, s, t, weighted=False), nx_unweighted)
-            self.assertEqual(shortest_path_length(spec, s, t, weighted=True), nx_weighted)
-            self.assertAlmostEqual(max_flow(spec, s, t), float(nx.maximum_flow_value(g, s, t)))
-
-    def test_validate_against_reference_detects_mismatch(self) -> None:
-        spec = GraphSpec(nodes=["A", "B", "C"], edges=[EdgeSpec(u="A", v="B"), EdgeSpec(u="B", v="C")])
-        ok = validate_against_reference(spec, "shortest_path_length", {"source": "A", "target": "C"}, 2)
-        self.assertTrue(ok.passed)
-        bad = validate_against_reference(spec, "shortest_path_length", {"source": "A", "target": "C"}, 1)
-        self.assertFalse(bad.passed)
-        self.assertEqual(bad.reason, "redundant_solver_mismatch")
-        self.assertEqual(solve_question(spec, "bridge_count"), 2)
+def qa(i=0, task="is_adjacent", answer="yes", t="bool", twin_of=None, **kw):
+    base = dict(item_id=f"i{i}", scene_id="tiny", level=2, task_type=task, capability="c",
+                question="Is there a direct link between A and B?", answer=answer, answer_type=t,
+                params={"a": "n0", "b": "n1"}, evidence=EvidenceRef(nodes=["n0", "n1"], edges=[("n0", "n1")]),
+                twin_of=twin_of, meta={"answer_hint": "hint"})
+    base.update(kw)
+    return QAItem(**base)
 
 
-class TestBalanceValidator(unittest.TestCase):
-    def test_detects_majority_skew_and_rebalances(self) -> None:
-        items = [{"task_type": "is_bridge", "answer": True} for _ in range(9)] + [
-            {"task_type": "is_bridge", "answer": False} for _ in range(3)
-        ] + [{"task_type": "node_count", "answer": i} for i in range(3, 13)]
-
-        report = check_balance(items, max_majority_fraction=0.70, min_group_size=10)
-        self.assertFalse(report.all_balanced)
-        self.assertFalse(report.per_task["is_bridge"].is_balanced)
-        self.assertTrue(report.per_task["node_count"].is_balanced)
-        self.assertAlmostEqual(report.per_task["is_bridge"].majority_fraction, 0.75)
-
-        kept = select_balanced_indices(items, max_per_class_ratio=1.0, seed=7)
-        rebalanced_items = [items[i] for i in kept]
-        after = check_balance(rebalanced_items, max_majority_fraction=0.70, min_group_size=5)
-        self.assertTrue(after.all_balanced)
-        self.assertEqual(after.per_task["is_bridge"].counts, {"true": 3, "false": 3})
+# ---- binomial ---------------------------------------------------------------------------------
+def test_binom_sf_known_values():
+    assert binom_sf(8, 10, 0.5) == pytest.approx(0.0546875)
+    assert binom_sf(0, 10, 0.5) == 1.0 and binom_sf(11, 10, 0.5) == 0.0
+    assert binom_sf(5, 5, 0.5) == pytest.approx(1 / 32)
+    assert 0 < binom_sf(600, 1000, 0.5) < 1e-8           # large n stays finite and tiny
+    assert binom_sf(3, 10, 0.0) == 0.0 and binom_sf(3, 10, 1.0) == 1.0
 
 
-if __name__ == "__main__":
-    unittest.main()
+# ---- construction ----------------------------------------------------------------------------
+def test_construction_gate():
+    s = make_tiny()
+    assert construction.check_item(qa(), s).passed
+    assert not construction.check_item(qa(), None).passed
+    cases = {
+        "unfilled": dict(question="Is {a} linked to B?"),
+        "hint": dict(meta={}),
+        "param id": dict(params={"a": "zz", "b": "n1"}),
+        "not mentioned": dict(question="Is there a direct link between A and C?"),
+        "evidence node": dict(evidence=EvidenceRef(nodes=["zz"])),
+        "evidence edge": dict(evidence=EvidenceRef(edges=[("n0", "n5")])),
+        "bool answer": dict(answer="maybe"),
+        "task": dict(task_type="nope"),
+        "type": dict(answer_type="int", answer="3"),     # int does not match is_adjacent (bool)
+    }
+    for name, kw in cases.items():
+        assert not construction.check_item(qa(**kw), s).passed, name
+    assert not construction.check_item(qa(task="count_nodes", t="int", answer="x", params={}), s).passed
+    assert not construction.check_item(qa(task="highest_degree_node", t="node", answer="Z", params={}), s).passed
+    assert not construction.check_item(qa(task="neighbors_of", t="node_list", answer="C, A", params={"x": "n1"},
+                                          question="Which nodes link to B?"), s).passed   # unsorted
+    assert not construction.check_item(qa(task="edges_cross", answer="no", params={}), s).passed  # needs positions
+
+
+# ---- balance ---------------------------------------------------------------------------------
+def test_balance_flags_skew_and_ignores_twins():
+    even = [qa(i, answer="yes" if i % 2 else "no") for i in range(40)]
+    assert check_balance(even).passed
+    skew = [qa(i, answer="yes") for i in range(40)]
+    r = check_balance(skew)
+    assert not r.passed and any("yes-share" in p for p in r.problems)
+    twins = [qa(100 + i, answer="no", twin_of=f"i{i}") for i in range(40)]      # twins must not count
+    assert not check_balance(skew + twins).passed
+    ints = [qa(i, task="count_nodes", t="int", answer="6") for i in range(30)]
+    assert any("count_nodes" in p for p in check_balance(ints).problems)
+    assert majority_baselines(even)["is_adjacent"] == 0.5
+
+
+def test_generated_dataset_passes_balance():
+    ds = generate_dataset(80, load_gen_config("medium"), base_seed=2, positions_fn=spring)
+    r = check_balance(ds.items)
+    assert 0.45 < r.yes_share < 0.55
+
+
+# ---- evidence ablation ------------------------------------------------------------------------
+@pytest.fixture()
+def rendered(tmp_path):
+    s = make_connected().model_copy(update={"positions": {"n0": (0, 0), "n1": (1, 0.4), "n2": (2, 0),
+                                                         "n3": (3, 0.6), "n4": (4, 0)}})
+    boxes = render(s, tmp_path / "conn.png")
+    return s, tmp_path / "conn.png", boxes
+
+
+def conn_item(**kw):
+    base = dict(item_id="c0", scene_id="conn", level=2, task_type="is_adjacent", capability="c", question="q",
+                answer="yes", answer_type="bool", params={"a": "n0", "b": "n1"},
+                evidence=EvidenceRef(nodes=["n0", "n1"], edges=[("n0", "n1")]), meta={"answer_hint": "h"})
+    base.update(kw)
+    return QAItem(**base)
+
+
+def test_ablation_gate_accepts_correct_boxes(rendered):
+    s, path, boxes = rendered
+    it = attach_boxes(conn_item(), boxes)
+    r = evidence_ablation.check_item(it, s, path)
+    assert r.passed, r.reason
+
+
+def test_ablation_gate_catches_bad_boxes(rendered):
+    s, path, boxes = rendered
+    good = attach_boxes(conn_item(), boxes)
+    assert not evidence_ablation.check_item(conn_item(), s, path).passed                       # no boxes at all
+    miss = good.model_copy(update={"evidence_boxes": good.evidence_boxes[:-1]})
+    assert "missing" in evidence_ablation.check_item(miss, s, path).reason
+    # y-axis flipped: boxes land on blank canvas
+    flipped = good.model_copy(update={"evidence_boxes": [
+        EvidenceBox(ref=b.ref, x=b.x, y=600 - b.y - b.h, w=b.w, h=b.h) for b in good.evidence_boxes]})
+    r = evidence_ablation.check_item(flipped, s, path)
+    assert not r.passed and "no drawn content" in r.reason
+    off = good.model_copy(update={"evidence_boxes": [
+        EvidenceBox(ref=b.ref, x=b.x + 900, y=b.y, w=b.w, h=b.h) for b in good.evidence_boxes]})
+    assert "outside" in evidence_ablation.check_item(off, s, path).reason
+    zero = good.model_copy(update={"evidence_boxes": [
+        EvidenceBox(ref=b.ref, x=b.x, y=b.y, w=0, h=b.h) for b in good.evidence_boxes]})
+    assert "no area" in evidence_ablation.check_item(zero, s, path).reason
+    assert "image not found" in evidence_ablation.check_item(good, s, path.parent / "x.png").reason
+    huge = good.model_copy(update={"evidence_boxes": [
+        EvidenceBox(ref=b.ref, x=0, y=0, w=600, h=600) for b in good.evidence_boxes]})
+    assert "hides everything" in evidence_ablation.check_item(huge, s, path).reason
+
+
+def test_mask_image_paints_only_the_boxes(rendered):
+    s, path, boxes = rendered
+    it = attach_boxes(conn_item(), boxes)
+    before = np.array(Image.open(path).convert("RGB"))
+    after = np.array(evidence_ablation.mask_image(Image.open(path), it.evidence_boxes, pad=0))
+    changed = (before != after).any(axis=2)
+    assert changed.any()
+    ys, xs = np.where(changed)
+    b = it.evidence_boxes
+    x0 = min(bb.x for bb in b) - 1; x1 = max(bb.x + bb.w for bb in b) + 1
+    y0 = min(bb.y for bb in b) - 1; y1 = max(bb.y + bb.h for bb in b) + 1
+    assert xs.min() >= x0 and xs.max() <= x1 and ys.min() >= y0 and ys.max() <= y1   # nothing outside
+    assert not (after[~changed] != before[~changed]).any()
+
+
+def test_masked_results_analysis_flags_leaky_tasks():
+    items = [qa(i, task="count_nodes", t="int", answer="6") for i in range(30)] + \
+            [qa(100 + i, task="is_adjacent", answer="yes" if i % 2 else "no") for i in range(30)]
+    all_right = {it.item_id: True for it in items}                      # model right even on masked images
+    rep = evidence_ablation.analyze_masked_results(items, all_right)
+    assert "is_adjacent" in rep.flagged_tasks
+    coin = {it.item_id: (n % 2 == 0) for n, it in enumerate(items)}     # coin-flip accuracy
+    assert not evidence_ablation.analyze_masked_results(items, coin).flagged_tasks
+
+
+def test_write_masked_images(rendered, tmp_path):
+    s, path, boxes = rendered
+    it = attach_boxes(conn_item(), boxes)
+    paths = evidence_ablation.write_masked_images([it, conn_item(item_id="nobox")], path.parent, tmp_path / "m")
+    assert set(paths) == {"c0"} and paths["c0"].exists()
+
+
+# ---- blind baseline ---------------------------------------------------------------------------
+def mr(item_id, correct):
+    return ModelResult(item_id=item_id, model="blind", prompt_variant="blind", correct=correct)
+
+
+def test_blind_analysis_task_level_and_item_level():
+    cfg = BlindBaselineConfig(model="m")
+    bools = [qa(i, answer="yes" if i % 2 else "no") for i in range(40)]
+    ints = [qa(100 + i, task="count_nodes", t="int", answer=str(5 + i % 3), params={}) for i in range(40)]
+    items = bools + ints
+    # blind model is at chance on yes/no (alternating), perfect on count_nodes (leaky wording)
+    res = [mr(it.item_id, n % 2 == 0) for n, it in enumerate(bools)] + [mr(it.item_id, True) for it in ints]
+    rep = blind_baseline.analyze_blind(items, res, cfg)
+    assert rep.flagged_tasks == ["count_nodes"] and rep.per_task["is_adjacent"]["flagged"] is False
+    assert {i.item_id for i in ints} <= rep.leaky_item_ids           # non-bool correct -> dropped
+    assert not (rep.leaky_item_ids & {i.item_id for i in bools})     # bool never dropped one by one
+    none = blind_baseline.analyze_blind(items, res, cfg.model_copy(update={"policy": "none"}))
+    assert not none.leaky_item_ids and none.flagged_tasks == ["count_nodes"]
+    # yes/no is flagged when the blind model beats its baseline by a clear margin
+    res2 = [mr(it.item_id, True) for it in bools]
+    assert "is_adjacent" in blind_baseline.analyze_blind(bools, res2, cfg).flagged_tasks
+    # failed calls are not judged
+    bad = [ModelResult(item_id=bools[0].item_id, model="b", error="boom")]
+    assert blind_baseline.analyze_blind(bools, bad, cfg).n_errors == 1
+
+
+def test_blind_twins_follow_their_partner():
+    cfg = BlindBaselineConfig(model="m")
+    base = qa(0, task="count_nodes", t="int", answer="6", params={})
+    twin = qa(1, task="count_nodes", t="int", answer="7", params={}, twin_of="i0")
+    rep = blind_baseline.analyze_blind([base, twin], [mr("i0", True)], cfg)
+    assert rep.leaky_item_ids == {"i0", "i1"}
+
+
+class BlindFake(Adapter):
+    """A blind model that 'knows' answers it should not (leaky wording) for the given questions."""
+    def __init__(self, knows: dict[str, str]):
+        super().__init__(ModelConfig(name="blind", provider="openai_compat", model_id="b", base_url="http://x"))
+        self.knows = knows
+
+    async def complete(self, prompt, image, *, max_tokens, temperature):
+        assert image is None                                   # the blind gate must never send a picture
+        q = prompt.user.split("Question: ")[1].split("\n")[0]
+        return AdapterResponse(json.dumps({"answer": self.knows.get(q, "0")}), 10, 2, "stop")
+
+
+def test_run_blind_baseline_end_to_end():
+    items = [qa(i, task="count_nodes", t="int", answer=str(5 + i % 4), params={},
+                question=f"How many nodes are there in diagram {i}?") for i in range(40)]
+    knows = {it.question: it.answer for it in items}
+    rep = asyncio.run(blind_baseline.run_blind_baseline(items, BlindFake(knows), BlindBaselineConfig(model="b")))
+    assert rep.flagged_tasks == ["count_nodes"] and len(rep.leaky_item_ids) == 40
+    assert rep.summary.n_called == 40
+    clueless = asyncio.run(blind_baseline.run_blind_baseline(items, BlindFake({}), BlindBaselineConfig(model="b")))
+    assert clueless.flagged_tasks == [] and clueless.leaky_item_ids == set()
+
+
+def test_degenerate_answer_distribution_is_not_a_blind_leak():
+    items = [qa(i, task="count_nodes", t="int", answer="6", params={}, question=f"q{i}") for i in range(30)]
+    rep = blind_baseline.analyze_blind(items, [mr(it.item_id, True) for it in items], BlindBaselineConfig(model="b"))
+    assert rep.flagged_tasks == []            # majority baseline is already 100%: nothing beyond a prior

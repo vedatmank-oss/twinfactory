@@ -1,0 +1,13 @@
+name: medium
+n_nodes: [10, 18]
+avg_degree: [2.2, 3.2]
+models: [tree_plus, gnp, ws, ba]
+directed_prob: 0.2
+weighted_prob: 0.35
+capacity_prob: 0.35
+connected_prob: 0.75
+max_edges: 30
+skins: [plain, power_grid, it_topology, supply_chain]
+layouts: [spring, kamada_kawai, circular, shell]
+weight_range: [1, 9]
+capacity_range: [1, 9]

@@ -1,0 +1,20 @@
+- program: count_nodes
+  texts:
+    - "How many nodes are shown in the diagram?"
+    - "Count the nodes in this network diagram. How many are there?"
+- program: count_edges
+  texts:
+    - "How many links (lines between nodes) does the diagram contain?"
+    - "Count every link drawn in the diagram. How many are there?"
+- program: degree_of
+  texts:
+    - "How many links are attached to node {x}?"
+    - "Node {x} has how many links connected to it?"
+- program: highest_degree_node
+  texts:
+    - "Which node has the most links attached to it? (There is exactly one.)"
+    - "Exactly one node has more links than any other. Which node is it?"
+- program: count_leaves
+  texts:
+    - "How many nodes have exactly one link attached?"
+    - "Count the nodes that are connected to the rest of the network by exactly one link."
